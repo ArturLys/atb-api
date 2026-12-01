@@ -705,7 +705,7 @@ class AsyncAtbClient(_AtbBase):
         """Submit a real order ONLY if confirm_purchase=True is explicitly provided."""
         if not confirm_purchase:
             raise ValueError("Refusing to submit a live ATB order without confirm_purchase=True.")
-        return await self._store_request("POST", "/checkout/create-order", require_auth=True, json_body=order_payload)
+        return await self._store_request("POST", "/checkout", require_auth=True, json_body=order_payload)
 
 
 class AtbClient(_AtbBase):
@@ -1114,4 +1114,4 @@ class AtbClient(_AtbBase):
         """Submit a real order ONLY if confirm_purchase=True is explicitly provided."""
         if not confirm_purchase:
             raise ValueError("Refusing to submit a live ATB order without confirm_purchase=True.")
-        return self._store_request("POST", "/checkout/create-order", require_auth=True, json_body=order_payload)
+        return self._store_request("POST", "/checkout", require_auth=True, json_body=order_payload)

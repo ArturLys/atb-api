@@ -14,8 +14,8 @@ Standard Python HTTP libraries hit Cloudflare 403 challenges on `api.zakaz.atbma
 - **Store directory & self-pickup locations** (`/shopsaddresses`, `/receiving/get-pickup-shops`, automatically handling ATB's internal `id` vs `shopId` mapping).
 - **Catalog, promotions & fast product search** (`/catalog/list`, `/catalog/{id}`, `/promo/actions`, `/product/{code}/extended`, `api.multisearch.io`).
 - **5-step OIDC PKCE OTP authentication** (`/register/login` -> `/auth/auth` -> `/third_mobile/interaction/{uid}/login` -> auth code -> `/auth/token`, using `id_token` Bearer auth) saved locally to `~/.config/atb/session.json`.
-- **Live cart, pickup slots, orders & e-receipts** (`/cart`, `/cart/clear`, `/checkout/data`, `/checkout/time-slots`, `/orders/active`, `/orders/completed`, `ereceipt.atbmarket.com`).
-- **Order safety**: checkout order submission requires `confirm_purchase=True` in code and is never exposed in CLI helpers.
+- **Live cart, pickup slots, orders, e-receipts & checkout builder** (`/cart`, `GET /cart/clear`, `/checkout/data`, `/checkout/time-slots`, `/orders/active`, `/orders/completed`, `/orders/statuses`, `UserInfo`, `ereceipt.atbmarket.com`).
+- **Order safety**: checkout order submission (`POST /checkout`) and cancellation (`POST /cabinet/cancel-order`) require explicit `confirm_purchase=True` / `confirm_cancel=True` in code and default to in-store cash pickup (`paymethod="cash"`); CLI commands never place or cancel orders.
 
 ## Installation
 

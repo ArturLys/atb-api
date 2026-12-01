@@ -42,6 +42,20 @@ NO_CACHE_HEADERS = {
     "Expires": "0",
 }
 
+PACKAGING_DEFAULT = 1
+PACKAGING_OWN_BAG = 3
+IF_NO_PRODUCT_MAP: dict[str, int] = {
+    "1": 1,
+    "replace": 1,
+    "замінити": 1,
+    "2": 2,
+    "remove": 2,
+    "видалити": 2,
+    "3": 3,
+    "call": 3,
+    "зателефонувати": 3,
+}
+
 
 class _AtbBase:
     """Shared request/response, OIDC PKCE, and schema helpers for sync & async clients."""
@@ -251,6 +265,95 @@ class _AtbBase:
             self.session.shop_id = old_or_sid
         self.session_store.save(self.session)
         return res
+
+    def _profile_headers(self) -> dict[str, str]:
+        tok = self._bearer_token
+        if not tok:
+            raise AuthRequiredError("Authentication required to access ATB user profile.")
+        return {
+            "Accept": "application/json",
+            "API-Key": OFFERS_API_KEY,
+            "Authorization": f"Bearer {tok}",
+            "User-Agent": "okhttp/4.12.0",
+        }
+
+    @staticmethod
+    def normalize_if_no_product(value: int | str) -> int:
+        """Normalize ATB missing-item preference (1=replace no call, 2=remove, 3=call)."""
+        key = str(value).strip().lower()
+        if key not in IF_NO_PRODUCT_MAP:
+            raise ValueError(
+                f"Invalid if_no_product={value!r}. Expected 1/'replace', 2/'remove', or 3/'call'."
+            )
+        return IF_NO_PRODUCT_MAP[key]
+
+    @staticmethod
+    def build_pickup_order_payload(
+        checkout_data: dict[str, Any],
+        *,
+        slot: str,
+        day: str = "today",
+        paymethod: str = "cash",
+        if_no_product: int | str = 1,
+        own_bag: bool = False,
+        user_name: str = "",
+        user_email: str = "",
+        note: str = "",
+        other_recipient_name: str | None = None,
+        other_recipient_phone: str | None = None,
+        available_slots: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build exact ATB POST /checkout payload for store pickup ('Самовивіз')."""
+        if day not in ("today", "tomorrow"):
+            raise ValueError("day must be 'today' or 'tomorrow'.")
+        dates = checkout_data.get("date") if isinstance(checkout_data, dict) else None
+        date_val = (dates or {}).get("tomorrowStart" if day == "tomorrow" else "todayStart")
+        if date_val is None:
+            raise ValueError(f"Checkout data missing date window for day={day!r}.")
+
+        allowed_pm = set((checkout_data.get("paymethod") or {}).values()) if isinstance(checkout_data, dict) else set()
+        pm = str(paymethod).strip().lower()
+        if pm not in ("cash", "abank") or (allowed_pm and pm not in allowed_pm):
+            raise ValueError(f"Unsupported ATB paymethod={paymethod!r}. Allowed: {sorted(allowed_pm or {'cash', 'abank'})}.")
+
+        resolved_slot = str(slot).strip()
+        if not resolved_slot:
+            raise ValueError("Time slot is required for ATB pickup checkout.")
+        if available_slots:
+            by_val = {str(s.get("value") or "").strip(): str(s.get("value") or "").strip() for s in available_slots}
+            by_txt = {str(s.get("text") or "").strip(): str(s.get("value") or "").strip() for s in available_slots}
+            if resolved_slot in by_val:
+                resolved_slot = by_val[resolved_slot]
+            elif resolved_slot in by_txt and by_txt[resolved_slot]:
+                resolved_slot = by_txt[resolved_slot]
+            else:
+                opts = [f"{s.get('value')} ({s.get('text')})" for s in available_slots]
+                raise ValueError(f"Invalid pickup slot {slot!r}. Available for {day}: {', '.join(opts)}")
+
+        is_other = bool((other_recipient_name or "").strip() or (other_recipient_phone or "").strip())
+        clean_name = user_name.strip()
+        clean_email = user_email.strip()
+        if not is_other and (not clean_name or "@" not in clean_email):
+            raise ValueError(
+                "ATB checkout requires user_name and a valid user_email when ordering for yourself "
+                "(your ATB UserInfo profile currently has them unset)."
+            )
+
+        return {
+            "date": date_val,
+            "slot": resolved_slot,
+            "if_no_product": _AtbBase.normalize_if_no_product(if_no_product),
+            "paymethod": pm,
+            "note": note.strip() or None,
+            "other_recipient_name": (other_recipient_name or "").strip() or None,
+            "other_recipient_phone": (other_recipient_phone or "").strip() or None,
+            "delivery_entrance": None,
+            "delivery_flat": None,
+            "delivery_floor": None,
+            "user_name": clean_name or ("-" if is_other else ""),
+            "user_email": clean_email or ("-" if is_other else ""),
+            "packs": PACKAGING_OWN_BAG if own_bag else PACKAGING_DEFAULT,
+        }
 
 
 class AsyncAtbClient(_AtbBase):
@@ -621,12 +724,11 @@ class AsyncAtbClient(_AtbBase):
         """Clear all items from the ATB shopping cart."""
         cid, sid = self._resolve_target(city_id, shop_id)
         return await self._store_request(
-            "POST",
+            "GET",
             "/cart/clear",
             require_auth=True,
             city_id=cid,
             shop_id=sid,
-            json_body={},
         )
 
     async def get_checkout_data(self, *, city_id: int | None = None, shop_id: int | None = None) -> Any:
@@ -665,9 +767,47 @@ class AsyncAtbClient(_AtbBase):
         """List active online ATB orders."""
         return await self._store_request("GET", "/orders/active", require_auth=True)
 
+    async def get_active_order(self, order_id: int | str) -> Any:
+        """Fetch details for a single active ATB order (includes pickup receiving_code when ready)."""
+        return await self._store_request("GET", f"/orders/active/{order_id}", require_auth=True)
+
     async def get_completed_orders(self) -> Any:
         """List completed online ATB orders."""
         return await self._store_request("GET", "/orders/completed", require_auth=True)
+
+    async def get_order_statuses(self) -> Any:
+        """Fetch ATB order status label mappings (requires auth)."""
+        return await self._store_request("GET", "/orders/statuses", require_auth=True, include_target=False)
+
+    async def get_profile(self) -> Any:
+        """Fetch authenticated customer profile (/UserInfo from clientstorage.atbmarket.com)."""
+        s = self._ensure_session()
+        resp = await s.request("GET", f"{USER_PROFILE_URL}/UserInfo", headers=self._profile_headers())
+        return self._parse_response(resp)
+
+    async def get_cancel_reasons(self) -> Any:
+        """Fetch ATB cancel reasons (/cabinet/get-cancel-payd-reasons). May return HTTP 403 if disabled."""
+        return await self._store_request("GET", "/cabinet/get-cancel-payd-reasons", require_auth=True)
+
+    async def cancel_order(
+        self,
+        order_id: int | str,
+        *,
+        reason: int | str | None = None,
+        text: str = "",
+        confirm_cancel: bool = False,
+    ) -> Any:
+        """Cancel an ATB order ONLY when confirm_cancel=True is passed explicitly."""
+        if not confirm_cancel:
+            raise ValueError("Refusing to cancel an ATB order without confirm_cancel=True.")
+        body: dict[str, Any] = {
+            "orderId": int(order_id) if str(order_id).isdigit() else str(order_id),
+        }
+        if reason is not None:
+            body["reason"] = reason
+        if text.strip():
+            body["text"] = text.strip()
+        return await self._store_request("POST", "/cabinet/cancel-order", require_auth=True, json_body=body)
 
     async def get_receipts(
         self,
@@ -1017,7 +1157,7 @@ class AtbClient(_AtbBase):
     def clear_cart(self, *, city_id: int | None = None, shop_id: int | None = None) -> Any:
         """Clear ATB cart."""
         cid, sid = self._resolve_target(city_id, shop_id)
-        return self._store_request("POST", "/cart/clear", require_auth=True, city_id=cid, shop_id=sid, json_body={})
+        return self._store_request("GET", "/cart/clear", require_auth=True, city_id=cid, shop_id=sid)
 
     def get_time_slots(
         self,
@@ -1049,8 +1189,46 @@ class AtbClient(_AtbBase):
     def get_active_orders(self) -> Any:
         return self._store_request("GET", "/orders/active", require_auth=True)
 
+    def get_active_order(self, order_id: int | str) -> Any:
+        """Fetch details for a single active ATB order (includes pickup receiving_code when ready)."""
+        return self._store_request("GET", f"/orders/active/{order_id}", require_auth=True)
+
     def get_completed_orders(self) -> Any:
         return self._store_request("GET", "/orders/completed", require_auth=True)
+
+    def get_order_statuses(self) -> Any:
+        """Fetch ATB order status label mappings."""
+        return self._store_request("GET", "/orders/statuses", require_auth=True, include_target=False)
+
+    def get_profile(self) -> Any:
+        """Fetch authenticated customer profile (/UserInfo from clientstorage.atbmarket.com)."""
+        s = self._ensure_session()
+        resp = s.request("GET", f"{USER_PROFILE_URL}/UserInfo", headers=self._profile_headers())
+        return self._parse_response(resp)
+
+    def get_cancel_reasons(self) -> Any:
+        """Fetch ATB cancel reasons (/cabinet/get-cancel-payd-reasons). May return HTTP 403 if disabled."""
+        return self._store_request("GET", "/cabinet/get-cancel-payd-reasons", require_auth=True)
+
+    def cancel_order(
+        self,
+        order_id: int | str,
+        *,
+        reason: int | str | None = None,
+        text: str = "",
+        confirm_cancel: bool = False,
+    ) -> Any:
+        """Cancel an ATB order ONLY when confirm_cancel=True is passed explicitly."""
+        if not confirm_cancel:
+            raise ValueError("Refusing to cancel an ATB order without confirm_cancel=True.")
+        body: dict[str, Any] = {
+            "orderId": int(order_id) if str(order_id).isdigit() else str(order_id),
+        }
+        if reason is not None:
+            body["reason"] = reason
+        if text.strip():
+            body["text"] = text.strip()
+        return self._store_request("POST", "/cabinet/cancel-order", require_auth=True, json_body=body)
 
     def get_checkout_data(self, *, city_id: int | None = None, shop_id: int | None = None) -> Any:
         """Preview checkout options/totals (read-only)."""

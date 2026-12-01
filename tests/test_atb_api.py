@@ -142,3 +142,55 @@ def test_live_public_atb_and_low_memory(tmp_path: Path) -> None:
 
         rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
         assert rss_mb < 160, f"Unexpectedly high RSS memory: {rss_mb:.1f} MB"
+
+
+def test_build_pickup_order_payload_and_cancel_guards(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "pickup.json")
+    client = AtbClient(city_id=433, shop_id=1679, session_store=store, token="tok")
+    checkout_data = {
+        "date": {"todayStart": 1796076000, "tomorrowStart": 1796162400},
+        "paymethod": {"online": "abank", "cash": "cash"},
+    }
+    slots = [{"value": "68400-72000", "text": "19:00 - 20:00"}]
+
+    # Translates human slot text and maps string preferences accurately
+    payload = client.build_pickup_order_payload(
+        checkout_data,
+        slot="19:00 - 20:00",
+        day="today",
+        paymethod="cash",
+        if_no_product="replace",
+        own_bag=True,
+        user_name="Test User",
+        user_email="test@example.com",
+        note="Без дзвінка",
+        available_slots=slots,
+    )
+    assert payload == {
+        "date": 1796076000,
+        "slot": "68400-72000",
+        "if_no_product": 1,
+        "paymethod": "cash",
+        "note": "Без дзвінка",
+        "other_recipient_name": None,
+        "other_recipient_phone": None,
+        "delivery_entrance": None,
+        "delivery_flat": None,
+        "delivery_floor": None,
+        "user_name": "Test User",
+        "user_email": "test@example.com",
+        "packs": 3,
+    }
+
+    with pytest.raises(ValueError, match="user_name and a valid user_email"):
+        client.build_pickup_order_payload(
+            checkout_data,
+            slot="68400-72000",
+            available_slots=slots,
+        )
+
+    with pytest.raises(ValueError, match="confirm_cancel=True"):
+        client.cancel_order(12345)
+
+    with pytest.raises(ValueError, match="confirm_purchase=True"):
+        client.create_order(payload)

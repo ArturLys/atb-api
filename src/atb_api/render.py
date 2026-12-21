@@ -35,14 +35,31 @@ def _page(title: str, body: str, query: str = "") -> str:
     )
 
 
+def fmt_unit_price(p: AtbProduct) -> str | None:
+    up = p.unit_price
+    return f"{up[0]:.2f} UAH/{up[1]}" if up else None
+
+
 def _fmt_price(p: AtbProduct) -> str:
     cur = p.current_price
     if cur is None:
         return "—"
-    if p.oldPrice and str(p.oldPrice) not in ("", str(p.newPrice)):
+    approx = "≈" if p.fromSearchIndex else ""
+    if p.was_price:
         disc = f" ({p.discountText})" if p.discountText else ""
-        return f"{cur:.2f} UAH (was {p.oldPrice}{disc})"
-    return f"{cur:.2f} UAH"
+        return f"{approx}{cur:.2f} UAH (was {p.was_price:.2f}{disc})"
+    return f"{approx}{cur:.2f} UAH"
+
+
+def fmt_stock(p: AtbProduct) -> str:
+    return f"stock:{p.inStockQuantity}" if p.inStockQuantity is not None else (p.stockStatus or "")
+
+
+def product_line(p: AtbProduct) -> str:
+    """One product as a Markdown bullet: title, price (and was-price), unit price, stock, code."""
+    extra = ", ".join(x for x in (fmt_unit_price(p), fmt_stock(p)) if x)
+    extra_str = f" ({extra})" if extra else ""
+    return f"- **{p.title.strip()}** — {_fmt_price(p)}{extra_str} `code:{p.resolved_code}`"
 
 
 def products_to_markdown(products: list[AtbProduct], *, header: str = "") -> str:
@@ -52,12 +69,7 @@ def products_to_markdown(products: list[AtbProduct], *, header: str = "") -> str
     lines: list[str] = []
     if header:
         lines.append(f"## {header}")
-    for p in products:
-        stock = p.stockStatus or (f"stock:{p.inStockQuantity}" if p.inStockQuantity is not None else "")
-        unit = p.pricePerUnitText or p.quantityType or ""
-        extra = ", ".join(x for x in (unit, stock) if x)
-        extra_str = f" ({extra})" if extra else ""
-        lines.append(f"- **{p.title}** — {_fmt_price(p)}{extra_str} `code:{p.resolved_code}`")
+    lines.extend(product_line(p) for p in products)
     return "\n".join(lines)
 
 
@@ -72,7 +84,7 @@ def products_to_html(products: list[AtbProduct], *, title: str = "ATB Products",
             "<tr>"
             f"<td><a href='/product/{code_q}'>{_e(p.title)}</a></td>"
             f"<td>{_e(_fmt_price(p))}</td>"
-            f"<td>{_e(p.pricePerUnitText or p.quantityType or '—')}</td>"
+            f"<td>{_e(fmt_unit_price(p) or '—')}</td>"
             f"<td>{_e(p.stockStatus or p.inStockQuantity or '—')}</td>"
             f"<td><code>{_e(p.resolved_code)}</code></td>"
             "</tr>"
@@ -128,7 +140,7 @@ def shops_to_markdown(shops: list[AtbShop]) -> str:
     lines = ["## ATB Shops"]
     for s in shops:
         lines.append(
-            f"- `shop_id:{s.id}` `city_id:{s.city_id}` (#{s.shop_num or '?'}) "
+            f"- `shop_id:{s.id}` `city_id:{s.city_id}` "
             f"**{s.city_name}, {s.street}** [{s.work_hours or '?'}]"
         )
     return "\n".join(lines)
@@ -149,10 +161,19 @@ def shops_to_html(shops: list[AtbShop]) -> str:
 
 
 def promos_to_markdown(promos: list[PromotionAction]) -> str:
-    """Render active ATB promo campaigns."""
+    """Render active ATB promo campaigns with their last day and items."""
     if not promos:
         return "_No promo campaigns found._"
-    return "\n".join(["## ATB Promotions", *(f"- **{p.label}** (`id:{p.id}`)" for p in promos)])
+    lines = ["## ATB Promotions"]
+    for pr in promos:
+        meta = [f"`id:{pr.id}`"]
+        if pr.totalProducts is not None:
+            meta.append(f"{pr.totalProducts} items")
+        if pr.last_day:
+            meta.append(f"through {pr.last_day}")
+        lines.append(f"- **{pr.label}** ({', '.join(meta)})")
+        lines.extend("  " + product_line(p) for p in pr.products)
+    return "\n".join(lines)
 
 
 def cart_to_markdown(cart: CartState) -> str:
@@ -164,8 +185,15 @@ def cart_to_markdown(cart: CartState) -> str:
         lines.append(
             f"- **{item.title or item.productCode}** × {item.quantity} — {item.newPrice or item.price or '?'} UAH `code:{item.productCode}`"
         )
-    if cart.summary:
-        lines.append(f"\nSummary: `{json.dumps(cart.summary, ensure_ascii=False)}`")
+    if cart.total is not None:
+        extra = []
+        disc = cart.summary.get("dicsountSimple")
+        if isinstance(disc, (int, float)) and disc > 0:
+            extra.append(f"discounts -{disc:.2f}")
+        min_sum = cart.summary.get("minSumOrder")
+        if isinstance(min_sum, (int, float)) and min_sum > 0:
+            extra.append(f"minimum order {min_sum:g} UAH")
+        lines.append(f"\n**Total: {cart.total:.2f} UAH**" + (f" ({'; '.join(extra)})" if extra else ""))
     return "\n".join(lines)
 
 

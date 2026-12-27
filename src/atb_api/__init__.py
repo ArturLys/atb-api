@@ -15,7 +15,7 @@ from .client import (
     AsyncAtbClient,
     AtbClient,
 )
-from .exceptions import ApiResponseError, AtbError, AuthRequiredError
+from .exceptions import ApiResponseError, AtbError, AuthRequiredError, ShopRequiredError
 from .models import (
     AtbProduct,
     AtbShop,
@@ -25,6 +25,7 @@ from .models import (
     OtpChallenge,
     PromotionAction,
 )
+from .planner import ListLine, Swap, cheaper_swaps, find_similar, list_total
 from .session import AtbSession, SessionStore, generate_pkce, normalize_phone
 
 __all__ = [
@@ -36,6 +37,9 @@ __all__ = [
     "AtbSession",
     "AtbShop",
     "AuthRequiredError",
+    "ListLine",
+    "ShopRequiredError",
+    "Swap",
     "CHECKS_API_URL",
     "CartItem",
     "CartState",
@@ -53,6 +57,9 @@ __all__ = [
     "REGISTER_URL",
     "SessionStore",
     "USER_PROFILE_URL",
+    "cheaper_swaps",
+    "find_similar",
     "generate_pkce",
+    "list_total",
     "normalize_phone",
 ]

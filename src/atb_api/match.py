@@ -11,12 +11,12 @@ if TYPE_CHECKING:
     from .models import AtbProduct
 
 # ATB titles mix in Latin look-alikes ("кypчaт", "шлiфований"); fold both sides to Cyrillic.
-_LOOKALIKES = str.maketrans("aceiopxyk", "асеіорхук")
+LOOKALIKES = str.maketrans("aceiopxyk", "асеіорхук")
 
 
 def norm(text: str | None) -> str:
     """Lowercase, fold Latin look-alikes and apostrophes, keep letters and digits."""
-    t = (text or "").lower().translate(_LOOKALIKES)
+    t = (text or "").lower().translate(LOOKALIKES)
     t = re.sub(r"[’ʼ'`]", "", t)
     return re.sub(r"[^0-9a-zа-яіїєґё]+", " ", t).strip()
 
@@ -68,6 +68,13 @@ def relevance(p: AtbProduct, stem_list: list[str]) -> tuple[int, int]:
 
 
 def rank_products(products: list[AtbProduct], query: str) -> list[AtbProduct]:
-    """Stable re-rank of search hits by relevance(); hits matching no query word (synonym noise) go last."""
+    """Stable re-rank of search hits by relevance(); hits matching no query word (synonym noise) go last.
+
+    When no hit is named by the query and most do not even mention it, the index matched a synonym
+    ("помідори" -> "Томати"): keep its order."""
     st = stems(query)
-    return sorted(products, key=lambda p: relevance(p, st)) if st else products
+    if not st:
+        return products
+    if not any(relevance(p, st)[0] == 0 for p in products) and 2 * sum(word_hits(st, p.title) > 0 for p in products) < len(products):
+        return products
+    return sorted(products, key=lambda p: relevance(p, st))

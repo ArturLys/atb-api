@@ -18,7 +18,7 @@ from atb_api import (
     generate_pkce,
     normalize_phone,
 )
-from atb_api.models import product_from_multisearch
+from atb_api.client import ADULTS_ONLY, NOT_IN_SHOP
 from atb_api.render import cart_to_markdown, categories_to_html, products_to_html, products_to_markdown
 
 
@@ -58,7 +58,7 @@ def test_multisearch_parsing_and_render() -> None:
     assert prods[0].current_price == 52.6
 
     md = products_to_markdown(prods, header="Milk")
-    assert "135089" in md and "52.60 UAH" in md
+    assert "135089" in md and "52.60 грн" in md
     html_out = products_to_html(prods, title="Milk")
     assert "/product/135089" in html_out
 
@@ -119,6 +119,7 @@ def test_oidc_verify_otp_uses_uid_and_saves_tokens(tmp_path: Path, monkeypatch: 
     assert sess.refresh_token == "ref-1"
 
 
+@pytest.mark.live
 def test_live_public_atb_and_low_memory(tmp_path: Path) -> None:
     # Public non-personal lookup: find Kyiv city shops or known public Lviv pickup store 1679 (city 433)
     store = SessionStore(tmp_path / "atb_live.json")
@@ -126,7 +127,8 @@ def test_live_public_atb_and_low_memory(tmp_path: Path) -> None:
         cats = client.get_categories()
         assert len(cats) >= 15
         html_cats = categories_to_html(cats)
-        assert "ATB Market Categories" in html_cats
+        assert "Категорії АТБ" in html_cats
+        assert sum(len(c.nested) for c in cats) > 100  # ATB sends "subcategories"
 
         total, hits = client.search_products("молоко", limit=5)
         assert total > 0 and len(hits) > 0
@@ -269,7 +271,7 @@ def test_catalog_join_gives_shop_price_and_flags_unstocked() -> None:
     rows = {"575": [{"productCode": 120014, "title": "Чіпси 60г", "newPrice": "20.30", "oldPrice": 0, "inStockQuantity": 60}]}
     chips, gone, unknown = AtbClient._with_catalog_rows(hits, rows)
     assert chips.current_price == 20.30 and chips.inStockQuantity == 60 and not chips.fromSearchIndex
-    assert gone.fromSearchIndex and gone.stockStatus == "not in shop catalog"
+    assert gone.fromSearchIndex and gone.stockStatus == NOT_IN_SHOP
     assert unknown.stockStatus is None  # its catalog was not fetched: no claim either way
 
 
@@ -304,9 +306,172 @@ def test_cart_totals_and_promo_end_date() -> None:
     })
     assert cart.total == 85.0 and cart.items[0].quantity == 2
     md = cart_to_markdown(cart)
-    assert "× 2" in md and "**Total: 85.00 UAH**" in md and "minimum order 199" in md
+    assert "× 2" in md and "**Разом: 85.00 грн**" in md and "мінімальне замовлення 199" in md
 
     promo = PromotionAction.model_validate({"id": 551, "title": "Jacobs", "endDate": "23.12.2026 00:00:00",
                                             "description": "<p>Діє до 22 грудня&nbsp;включно</p>"})
     assert promo.last_day == "22.12.2026"
     assert promo.description_text == "Діє до 22 грудня включно"
+
+
+# ---- 0.2.0; titles are real ones from shop 1679.
+
+from atb_api import ListLine, cheaper_swaps, find_similar, list_total  # noqa: E402
+from atb_api.login_page import LoginPage  # noqa: E402
+from atb_api.models import CategoryNode  # noqa: E402
+
+
+def _p(code: int, title: str, price: float, stock: float = 50, **kw: object) -> AtbProduct:
+    return AtbProduct(productCode=code, title=title, newPrice=price, inStockQuantity=stock, categoryId=1, **kw)
+
+
+def test_unit_price_reads_multipacks_and_pieces() -> None:
+    assert _p(1, "Чай (25 ф/п х 2г) Alokozay чорний", 42.21).unit_price == (844.2, "kg")
+    assert _p(2, "Цукор 0,5 кг Своя лінія порційний вах (100 шт*5г)", 38.9).unit_price == (77.8, "kg")
+    assert _p(3, "Яйце куряче 10 шт Квочка 1 категорія фас", 61.9).unit_price == (6.19, "pc")
+    assert _p(4, "Папір туалетний 1шт Кохавинка без втулки", 13.8).unit_price == (13.8, "pc")
+    assert _p(5, "Огірки 1000г/600г Розумний вибір солоні", 88.11).unit_price == (88.11, "kg")
+    assert _p(6, "Рукавички господарські", 20).unit_price is None
+
+
+def test_category_tree_reads_lowercase_subcategories() -> None:
+    tree = AtbClient._parse_categories([{"id": 287, "name": "Овочі та фрукти", "subcategories": [{"id": 289, "name": "Овочі"}]}])
+    assert [n.id for n in tree[0].nested] == [289]
+
+
+def test_adult_aisle_is_not_reported_as_missing() -> None:
+    tree = [CategoryNode.model_validate({"id": 325, "name": "Хліб", "subcategories": [{"id": 331}]})]
+    beer = AtbProduct(productCode=1, title="Пиво", categoryId="310", stockStatus=NOT_IN_SHOP)
+    bread = AtbProduct(productCode=2, title="Хліб", categoryId="331", stockStatus=NOT_IN_SHOP)
+    assert [p.stockStatus for p in AtbClient._label_adult([beer, bread], tree)] == [ADULTS_ONLY, NOT_IN_SHOP]
+
+
+def test_rank_keeps_index_order_for_synonyms_and_sold_out_goes_last() -> None:
+    tomato = AtbProduct(title="Томати тепличні", categoryName="Овочі")
+    spice = AtbProduct(title="Суміш прянощів 15г Kamis сушені помідори", categoryName="Спеції")
+    cherry = AtbProduct(title="Томат Черрі 250гр", categoryName="Овочі")
+    assert rank_products([tomato, cherry, spice], "помідори") == [tomato, cherry, spice]
+    gone, here = _p(1, "Філе", 339.89, 0), _p(2, "Філе", 199.89)
+    assert AtbClient._sold_out_last([gone, here]) == [here, gone]
+
+
+def test_find_similar_prefers_same_kind_fat_and_size() -> None:
+    milk = _p(1, "Молоко 0,9 кг Молокія 2,5%", 52.2, brand="Молокія")
+    aisle = [
+        milk,
+        _p(2, "Молоко 2 кг Щоденний збір 2,5%", 125.9),
+        _p(3, "Молоко 0,9кг Своя Лінія 2,5%", 44.9),
+        _p(4, "Молоко 0,9 кг Своя Лінія 1%", 53.7),
+        _p(5, "Молоко 0,84 кг Ферма 2,5%", 48.9, 0),  # sold out
+        _p(6, "Напій соєвий 1 л", 80),
+    ]
+    assert [p.resolved_code for p in find_similar(milk, aisle)][:2] == ["3", "4"]
+    assert {p.resolved_code for p in find_similar(milk, aisle)} == {"2", "3", "4"}
+    assert [p.resolved_code for p in find_similar(milk, aisle, strict=True)] == ["3"]
+
+    cream = _p(20, "Сметана 370 г Молокія 20%", 63.63, brand="Молокія")
+    dairy = [_p(21, "Продукт молоковмісний сметанний 400г Розумний вибір 20%", 29.2), _p(22, "Сметана 400 г Щоденний збір 20% п/ет", 52.9)]
+    assert [p.resolved_code for p in find_similar(cream, dairy)] == ["22", "21"]
+    assert [p.resolved_code for p in find_similar(cream, dairy, strict=True)] == ["22"]
+    free = _p(40, "Молоко безлактозне 950г Яготинське 2,5%", 70.92, brand="Яготинське")
+    shelf = [_p(41, "Молоко 0,9кг Своя Лінія 2,5%", 44.9), _p(42, "Молоко 0,9 кг Біло без лактози 1%", 75)]
+    assert [p.resolved_code for p in find_similar(free, shelf)] == ["42", "41"]
+    assert find_similar(free, shelf, strict=True) == []
+    peas = _p(50, "Гoрoшoк зелений 420 г Верес Європейський з/б", 51.03, brand="Верес")
+    cans = [
+        _p(51, "Горошок 400г De Luxe Foods&Goods Selected зелений консервований", 35.9),
+        _p(52, "Горошок 420г Своя лінія зелений", 39.9),
+        _p(53, "Кукурудза 340 г Верес Європейська", 30),
+        _p(54, "Квасоля 420 г Верес Європейська", 30),
+    ]
+    assert {p.resolved_code for p in find_similar(peas, cans, strict=True)} == {"51", "52"}
+    mayo = _p(60, "Майонез 300г Торчин Європейський 72%", 53.82, brand="Торчин")
+    assert find_similar(mayo, [_p(61, "Майонез 300 г Щедро Провансаль 67%", 41.9)], strict=True)
+    assert not find_similar(mayo, [_p(62, "Майонез 300 г Щедро Легкий 30%", 35)], strict=True)
+    smoked = _p(70, "Ковбаса 280 г Добров Сервелат в/к", 215.6, brand="Добров")
+    rack = [_p(71, "Ковбаса 300 г Ковбасний ряд Куряча вар", 39.9), _p(72, "Ковбаса 300 г Своя лінія Салямі в/к", 119.9)]
+    assert [p.resolved_code for p in find_similar(smoked, rack, strict=True)] == ["72"]
+    white = _p(31, "Капуста", 20.7, quantityType="кг")
+    assert find_similar(_p(30, "Капуста Пекінська", 29.89, quantityType="кг"), [white], strict=True) == []
+
+    tomato = _p(10, "Томати тепличні", 179.89, quantityType="кг")
+    veg = [_p(11, "Огірки тепличні", 199.89, quantityType="кг"), _p(12, "Томати коктейльні 1 гат", 259.89, quantityType="кг")]
+    assert find_similar(tomato, veg)[0].resolved_code == "12"
+
+
+def test_list_total_and_cheaper_swaps() -> None:
+    milk = _p(1, "Молоко 0,9 кг Молокія 2,5%", 52.2, brand="Молокія", oldPrice=60.2)
+    lines = [
+        ListLine("1", 2, product=milk),
+        ListLine("7", 1, product=_p(7, "Фарш 0,5 кг", 119.9, 0)),
+        ListLine("8", 5, product=_p(8, "Банан", 77.9, 3, quantityType="кг")),
+        ListLine("9", 1, error="HTTP 404: Товар не знайдено"),
+    ]
+    assert [x.available for x in lines] == [True, False, True, False]
+    assert lines[2].short and not lines[0].short
+    assert list_total(lines) == 104.4 + 389.5 and lines[0].saved == 16.0
+    cheap = [_p(3, "Молоко 0,9кг Своя Лінія 2,5%", 44.9), _p(4, "Молоко 0,9 кг Своя Лінія 1%", 20.0), _p(5, "Молоко 0,9 кг Біло 2,5%", 30.0, 1)]
+    (swap,) = cheaper_swaps(lines, {"1": cheap}, over_by=10)
+    assert swap.product.resolved_code == "3" and swap.saving == 14.6  # not the 1% one, nor the one with a single pack left
+    assert cheaper_swaps(lines, {"1": cheap}, over_by=0) == []
+
+
+def test_env_ids_ignore_unfilled_placeholders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ATB_SHOP_ID", "${user_config.shop_id}")
+    monkeypatch.setenv("ATB_CITY_ID", "")
+    monkeypatch.setenv("ATB_OVER_18", "true")
+    sess = SessionStore(tmp_path / "s.json").load()
+    assert sess.shop_id is None and sess.city_id is None and sess.is_over_18
+
+
+def test_login_page_keeps_codes_local_and_signs_in() -> None:
+    import urllib.error
+    import urllib.request
+
+    from atb_api import AtbError
+
+    calls: list[tuple[str, str]] = []
+
+    class Fake:
+        def request_otp(self, phone: str) -> None:
+            normalize_phone(phone)
+            calls.append(("phone", phone))
+
+        def verify_otp(self, code: str) -> None:
+            calls.append(("code", code))
+            if code != "1234":
+                raise AtbError("wrong <code>")
+
+        def close(self) -> None:
+            calls.append(("closed", ""))
+
+    done: list[bool] = []
+    page = LoginPage(Fake(), lambda: done.append(True))  # type: ignore[arg-type]
+    url = page.start()
+    try:
+        assert url.startswith("http://127.0.0.1:")
+
+        def send(data: str | None = None, to: str = url) -> str:
+            with urllib.request.urlopen(to, data=data.encode() if data else None, timeout=5) as r:
+                return r.read().decode()
+
+        assert "name='phone'" in send()
+        with pytest.raises(urllib.error.HTTPError):
+            send(to=url.rsplit("/", 1)[0] + "/")  # no secret path, no page
+        assert "Код не надіслано" in send("phone=12") and not calls
+        assert "name='code'" in send("phone=0731234567")
+        assert "wrong &lt;code&gt;" in send("code=0000") and not done
+        assert "Готово" in send("code=1234") and done == [True] and page.done
+    finally:
+        page.close()
+    assert not page.is_open and calls[-1][0] == "closed"
+
+
+@pytest.mark.live
+def test_live_substitutes_and_adult_label(tmp_path: Path) -> None:
+    with AtbClient(city_id=433, shop_id=1679, session_store=SessionStore(tmp_path / "s.json")) as client:
+        _, hits = client.search_products("молоко", limit=3)
+        subs = client.get_substitutes(hits[0].resolved_code, limit=3)
+        assert subs and all((p.inStockQuantity or 0) > 0 and "олоко" in p.title for p in subs)
+        _, beer = client.search_products("пиво", limit=3)
+        assert any(p.stockStatus == ADULTS_ONLY for p in beer)

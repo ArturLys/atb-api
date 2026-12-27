@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from curl_cffi import requests as cffi_requests
 
-from .exceptions import ApiResponseError, AtbError, AuthRequiredError
+from .exceptions import ApiResponseError, AtbError, AuthRequiredError, ShopRequiredError
 from .models import (
     AtbProduct,
     AtbShop,
@@ -22,6 +22,7 @@ from .models import (
     unit_price_key,
 )
 from .match import best_matches, norm, query_words, rank_products, relevance, stems
+from .planner import find_similar
 from .session import AtbSession, SessionStore, generate_pkce, normalize_phone
 
 ONLINE_STORE_URL = "https://api.zakaz.atbmarket.com/api/v3"
@@ -44,6 +45,9 @@ MULTISEARCH_GROUP_CAP = 100
 SHOPS_TTL = 3600.0
 CATALOG_TTL = 600.0
 CATALOG_PAGE_SIZE = 40
+
+NOT_IN_SHOP = "немає в цьому магазині"
+ADULTS_ONLY = "18+, увімкни ATB_OVER_18"
 
 NO_CACHE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -101,7 +105,8 @@ class _AtbBase:
         self.timeout = timeout
         self._shops: list[AtbShop] | None = None
         self._shops_at = 0.0
-        self._catalogs: dict[tuple[int, int, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._tree: tuple[float, bool, list[CategoryNode]] | None = None
+        self._catalogs: dict[tuple[int, int, int, bool], tuple[float, list[dict[str, Any]]]] = {}
 
     def _session_target(
         self,
@@ -111,7 +116,7 @@ class _AtbBase:
         cid = city_id if city_id is not None else self.session.city_id
         sid = shop_id if shop_id is not None else self.session.shop_id
         if cid is None or sid is None:
-            raise ValueError(
+            raise ShopRequiredError(
                 "city_id and shop_id are required (pass them explicitly, set ATB_CITY_ID / "
                 "ATB_SHOP_ID, or run 'atb set-shop --city-id <ID> --shop-id <ID>')."
             )
@@ -135,6 +140,18 @@ class _AtbBase:
 
     def _shops_cached(self) -> list[AtbShop] | None:
         return self._shops if self._shops is not None and time.time() - self._shops_at < SHOPS_TTL else None
+
+    def _tree_cached(self) -> list[CategoryNode] | None:
+        hit = self._tree
+        return hit[2] if hit and hit[1] == self.session.is_over_18 and time.time() - hit[0] < SHOPS_TTL else None
+
+    def _cache_tree(self, raw: Any) -> list[CategoryNode]:
+        tree = self._parse_categories(raw)
+        self._tree = (time.time(), self.session.is_over_18, tree)
+        return tree
+
+    def _age_params(self) -> dict[str, str]:
+        return {"isOver18": str(self.session.is_over_18).lower()}
 
     def _cache_shops(self, raw: Any) -> list[AtbShop]:
         self._shops, self._shops_at = self._parse_shops(raw), time.time()
@@ -166,11 +183,11 @@ class _AtbBase:
         start = (max(1, int(page)) - 1) * per_page
         return items[start : start + per_page]
 
-    def _catalog_cached(self, key: tuple[int, int, int]) -> list[dict[str, Any]] | None:
+    def _catalog_cached(self, key: tuple[int, int, int, bool]) -> list[dict[str, Any]] | None:
         hit = self._catalogs.get(key)
         return hit[1] if hit and time.time() - hit[0] < CATALOG_TTL else None
 
-    def _cache_catalog(self, key: tuple[int, int, int], raw: Any) -> list[dict[str, Any]]:
+    def _cache_catalog(self, key: tuple[int, int, int, bool], raw: Any) -> list[dict[str, Any]]:
         rows = [r for r in (raw.get("products", []) if isinstance(raw, dict) else []) if isinstance(r, dict)]
         self._catalogs[key] = (time.time(), rows)
         return rows
@@ -185,12 +202,30 @@ class _AtbBase:
             cat_rows = index.get(str(p.categoryId))
             row = cat_rows.get(p.resolved_code) if cat_rows is not None else None
             if row is None:
-                out.append(p.model_copy(update={"stockStatus": "not in shop catalog"}) if cat_rows is not None else p)
+                out.append(p.model_copy(update={"stockStatus": NOT_IN_SHOP}) if cat_rows is not None else p)
                 continue
             out.append(AtbProduct.model_validate(
                 {**row, "brand": p.brand, "url": p.url, "categoryId": p.categoryId, "categoryName": p.categoryName}
             ))
         return out
+
+    def _needs_age_check(self, products: list[AtbProduct]) -> bool:
+        return not self.session.is_over_18 and any(p.stockStatus == NOT_IN_SHOP for p in products)
+
+    @staticmethod
+    def _label_adult(products: list[AtbProduct], tree: list[CategoryNode]) -> list[AtbProduct]:
+        """Alcohol and tobacco aisles are left out of the category tree until isOver18 is set: say so, not "not sold"."""
+        visible = {str(n.id) for c in tree for n in (c, *c.nested)}
+        return [
+            p.model_copy(update={"stockStatus": ADULTS_ONLY})
+            if p.stockStatus == NOT_IN_SHOP and str(p.categoryId) not in visible else p
+            for p in products
+        ]
+
+    @staticmethod
+    def _sold_out_last(products: list[AtbProduct]) -> list[AtbProduct]:
+        """Keep the ranking, but a page should open with what is on the shelf."""
+        return sorted(products, key=lambda p: p.inStockQuantity is None or p.inStockQuantity <= 0)
 
     @staticmethod
     def _search_params(query: str, shop_id: int) -> dict[str, Any]:
@@ -678,7 +713,7 @@ class AsyncAtbClient(_AtbBase):
         """List ATB self-pickup shops in a given cityId."""
         cid = city_id if city_id is not None else self.session.city_id
         if cid is None:
-            raise ValueError("city_id is required to list pickup shops.")
+            raise ShopRequiredError("city_id is required to list pickup shops.")
         raw = await self._store_request(
             "POST",
             "/receiving/get-pickup-shops",
@@ -693,11 +728,13 @@ class AsyncAtbClient(_AtbBase):
 
     async def get_categories(self) -> list[CategoryNode]:
         """Fetch ATB top-level and nested catalog categories."""
-        raw = await self._store_request("GET", "/catalog/list", include_target=False)
-        return self._parse_categories(raw)
+        cached = self._tree_cached()
+        if cached is not None:
+            return cached
+        return self._cache_tree(await self._store_request("GET", "/catalog/list", include_target=False, params=self._age_params()))
 
     async def _catalog_rows(self, cid: int, sid: int, category_id: int | str) -> list[dict[str, Any]]:
-        key = (cid, sid, int(category_id))
+        key = (cid, sid, int(category_id), self.session.is_over_18)
         cached = self._catalog_cached(key)
         if cached is not None:
             return cached
@@ -755,7 +792,8 @@ class AsyncAtbClient(_AtbBase):
     async def _shop_cards(self, products: list[AtbProduct], cid: int, sid: int) -> list[AtbProduct]:
         cats = {str(p.categoryId) for p in products if p.categoryId is not None}
         rows = await asyncio.gather(*(self._catalog_rows(cid, sid, c) for c in cats), return_exceptions=True)
-        return self._with_catalog_rows(products, {c: r for c, r in zip(cats, rows) if isinstance(r, list)})
+        cards = self._with_catalog_rows(products, {c: r for c, r in zip(cats, rows) if isinstance(r, list)})
+        return self._label_adult(cards, await self.get_categories()) if self._needs_age_check(cards) else cards
 
     async def search_products(
         self,
@@ -772,7 +810,7 @@ class AsyncAtbClient(_AtbBase):
         query's words. promo_only keeps discounted items, cheapest per kg / L first.
         """
         if shop_id is None and self.session.shop_id is None:
-            raise ValueError("shop_id is required for ATB product search.")
+            raise ShopRequiredError("shop_id is required for ATB product search.")
         cid, sid = await self.resolve_target(None, shop_id)
         hits = await self._search_index(query, sid)
         words = query_words(query)
@@ -783,7 +821,7 @@ class AsyncAtbClient(_AtbBase):
         if promo_only:
             hits = self.promo_view(await self._shop_cards(hits, cid, sid), query)
             return len(hits), self.paginate(hits, page, limit)
-        return len(hits), await self._shop_cards(self.paginate(hits, page, limit), cid, sid)
+        return len(hits), self._sold_out_last(await self._shop_cards(self.paginate(hits, page, limit), cid, sid))
 
     async def get_product(
         self,
@@ -802,7 +840,38 @@ class AsyncAtbClient(_AtbBase):
         )
         return AtbProduct.model_validate(raw)
 
-    # ---- Authenticated Cart, Receiving, Time Slots, Orders & Receipts ----
+    async def get_substitutes(
+        self,
+        product: AtbProduct | int | str,
+        *,
+        city_id: int | None = None,
+        shop_id: int | None = None,
+        limit: int = 5,
+    ) -> list[AtbProduct]:
+        """In-stock products from the same aisle, closest to `product` (an extended card or a code) first."""
+        if not isinstance(product, AtbProduct):
+            product = await self.get_product(product, city_id=city_id, shop_id=shop_id)
+        if product.categoryId is None:
+            return []
+        aisle = await self.get_category_products(int(product.categoryId), city_id=city_id, shop_id=shop_id)
+        return find_similar(product, aisle, limit=limit)
+
+    # ---- Authenticated: favourites, cart, receiving, time slots, orders & receipts ----
+
+    async def get_favorites(self, *, city_id: int | None = None, shop_id: int | None = None) -> list[AtbProduct]:
+        """The account's favourites ('Обране' in the app), priced for one shop."""
+        cid, sid = await self.resolve_target(city_id, shop_id)
+        raw = await self._store_request("GET", "/wishlist/list", require_auth=True, city_id=cid, shop_id=sid)
+        return [AtbProduct.model_validate(r) for r in raw or [] if isinstance(r, dict)]
+
+    async def set_favorite(self, product_code: int | str, favorite: bool = True) -> Any:
+        """Add a product to the account's favourites, or take it out with favorite=False."""
+        return await self._store_request(
+            "POST",
+            "/wishlist/add" if favorite else "/wishlist/remove",
+            require_auth=True,
+            json_body={"productCode": int(product_code)},
+        )
 
     async def set_self_pickup(self, *, city_id: int | None = None, shop_id: int | None = None) -> Any:
         """Pin self-pickup store (accepts either catalog shop.id like 1679 or external shop.shopId like 101494)."""
@@ -1168,7 +1237,7 @@ class AtbClient(_AtbBase):
         """List ATB self-pickup shops in a given cityId."""
         cid = city_id if city_id is not None else self.session.city_id
         if cid is None:
-            raise ValueError("city_id is required to list pickup shops.")
+            raise ShopRequiredError("city_id is required to list pickup shops.")
         return self._parse_shops(
             self._store_request(
                 "POST",
@@ -1184,10 +1253,13 @@ class AtbClient(_AtbBase):
 
     def get_categories(self) -> list[CategoryNode]:
         """Fetch ATB catalog categories."""
-        return self._parse_categories(self._store_request("GET", "/catalog/list", include_target=False))
+        cached = self._tree_cached()
+        if cached is not None:
+            return cached
+        return self._cache_tree(self._store_request("GET", "/catalog/list", include_target=False, params=self._age_params()))
 
     def _catalog_rows(self, cid: int, sid: int, category_id: int | str) -> list[dict[str, Any]]:
-        key = (cid, sid, int(category_id))
+        key = (cid, sid, int(category_id), self.session.is_over_18)
         cached = self._catalog_cached(key)
         if cached is not None:
             return cached
@@ -1235,7 +1307,8 @@ class AtbClient(_AtbBase):
                 rows[c] = self._catalog_rows(cid, sid, c)
             except AtbError:
                 pass
-        return self._with_catalog_rows(products, rows)
+        cards = self._with_catalog_rows(products, rows)
+        return self._label_adult(cards, self.get_categories()) if self._needs_age_check(cards) else cards
 
     def search_products(
         self,
@@ -1248,7 +1321,7 @@ class AtbClient(_AtbBase):
     ) -> tuple[int, list[AtbProduct]]:
         """Search one shop; same behaviour as AsyncAtbClient.search_products."""
         if shop_id is None and self.session.shop_id is None:
-            raise ValueError("shop_id is required for ATB product search.")
+            raise ShopRequiredError("shop_id is required for ATB product search.")
         cid, sid = self.resolve_target(None, shop_id)
         hits = self._search_index(query, sid)
         words = query_words(query)
@@ -1258,7 +1331,7 @@ class AtbClient(_AtbBase):
         if promo_only:
             hits = self.promo_view(self._shop_cards(hits, cid, sid), query)
             return len(hits), self.paginate(hits, page, limit)
-        return len(hits), self._shop_cards(self.paginate(hits, page, limit), cid, sid)
+        return len(hits), self._sold_out_last(self._shop_cards(self.paginate(hits, page, limit), cid, sid))
 
     def get_product(
         self,
@@ -1271,6 +1344,39 @@ class AtbClient(_AtbBase):
         cid, sid = self.resolve_target(city_id, shop_id)
         raw = self._store_request("GET", f"/product/{product_code}/extended", city_id=cid, shop_id=sid)
         return AtbProduct.model_validate(raw)
+
+    def get_substitutes(
+        self,
+        product: AtbProduct | int | str,
+        *,
+        city_id: int | None = None,
+        shop_id: int | None = None,
+        limit: int = 5,
+    ) -> list[AtbProduct]:
+        """In-stock products from the same aisle, closest to `product` (an extended card or a code) first."""
+        if not isinstance(product, AtbProduct):
+            product = self.get_product(product, city_id=city_id, shop_id=shop_id)
+        if product.categoryId is None:
+            return []
+        aisle = self.get_category_products(int(product.categoryId), city_id=city_id, shop_id=shop_id)
+        return find_similar(product, aisle, limit=limit)
+
+    # ---- Authenticated: favourites, cart, receiving, time slots, orders & receipts ----
+
+    def get_favorites(self, *, city_id: int | None = None, shop_id: int | None = None) -> list[AtbProduct]:
+        """The account's favourites ('Обране' in the app), priced for one shop."""
+        cid, sid = self.resolve_target(city_id, shop_id)
+        raw = self._store_request("GET", "/wishlist/list", require_auth=True, city_id=cid, shop_id=sid)
+        return [AtbProduct.model_validate(r) for r in raw or [] if isinstance(r, dict)]
+
+    def set_favorite(self, product_code: int | str, favorite: bool = True) -> Any:
+        """Add a product to the account's favourites, or take it out with favorite=False."""
+        return self._store_request(
+            "POST",
+            "/wishlist/add" if favorite else "/wishlist/remove",
+            require_auth=True,
+            json_body={"productCode": int(product_code)},
+        )
 
     def set_self_pickup(self, *, city_id: int | None = None, shop_id: int | None = None) -> Any:
         """Pin self-pickup store (accepts either catalog shop.id like 1679 or external shop.shopId like 101494)."""

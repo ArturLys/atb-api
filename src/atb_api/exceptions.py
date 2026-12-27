@@ -13,6 +13,10 @@ class AuthRequiredError(AtbError):
     """Raised when an operation requires an authenticated user session."""
 
 
+class ShopRequiredError(AtbError, ValueError):
+    """Raised when a call needs a shop and none was passed or pinned."""
+
+
 class ApiResponseError(AtbError):
     """Raised when ATB HTTP endpoints return an error status or unexpected payload."""
 

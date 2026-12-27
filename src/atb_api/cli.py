@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from typing import Any
 
 from .client import AtbClient
 from .exceptions import AtbError
+from .login_page import LoginPage, open_in_browser
 from .render import (
     cart_to_markdown,
     categories_to_html,
@@ -48,6 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_login = sub.add_parser("login", help="Interactive phone + SMS OTP login")
     s_login.add_argument("--phone")
+    s_login.add_argument("--web", action="store_true", help="Type the phone and code on a local browser page instead")
+    sub.add_parser("logout", help="Forget the saved ATB login (keeps the pinned shop)")
 
     sub.add_parser("status", help="Show local ATB session info")
 
@@ -74,6 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_prod = sub.add_parser("product", help="Get extended details for productCode")
     s_prod.add_argument("product_code")
 
+    s_sub = sub.add_parser("substitutes", help="In-stock stand-ins for productCode from the same aisle")
+    s_sub.add_argument("product_code")
+
+    sub.add_parser("favorites", help="Show the account's favourites (requires login)")
     sub.add_parser("promos", help="List active promo campaigns")
     sub.add_parser("cart", help="Show live ATB cart (requires login)")
     sub.add_parser("slots", help="Show pickup/delivery time slots (requires login)")
@@ -115,6 +123,18 @@ def main(argv: list[str] | None = None) -> int:
                         }
                     )
                 )
+            elif args.cmd == "logout":
+                client.session_store.clear_tokens()
+                print("Logged out.")
+            elif args.cmd == "login" and args.web:
+                page = LoginPage(client)
+                url = page.start()
+                open_in_browser(url)
+                print(f"Finish signing in here: {url}")
+                while page.is_open:
+                    time.sleep(0.5)
+                print("Logged in." if page.done else "The page timed out, nothing changed.")
+                return 0 if page.done else 1
             elif args.cmd == "login":
                 phone = args.phone or input("Phone (+380XXXXXXXXX): ").strip()
                 ch = client.request_otp(phone)
@@ -163,20 +183,24 @@ def main(argv: list[str] | None = None) -> int:
                 if args.format == "json":
                     print(_dump_json([i.model_dump(mode="json") for i in items]))
                 elif args.format == "html":
-                    print(products_to_html(items, title=f"ATB Category {args.category_id}"))
+                    print(products_to_html(items, title=f"Категорія {args.category_id}"))
                 else:
-                    print(products_to_markdown(items, header=f"ATB Category {args.category_id}"))
+                    print(products_to_markdown(items, header=f"Категорія {args.category_id}"))
             elif args.cmd == "search":
                 total, items = client.search_products(args.query, page=args.page, limit=args.limit)
                 if args.format == "json":
                     print(_dump_json({"total": total, "items": [i.model_dump(mode="json") for i in items]}))
                 elif args.format == "html":
-                    print(products_to_html(items, title=f"ATB Search: {args.query} ({total} total)", query=args.query))
+                    print(products_to_html(items, title=f"Пошук: {args.query} ({total})", query=args.query))
                 else:
-                    print(products_to_markdown(items, header=f"ATB Search: {args.query} ({total} total)"))
+                    print(products_to_markdown(items, header=f"Пошук: {args.query} ({total})"))
             elif args.cmd == "product":
                 prod = client.get_product(args.product_code)
-                print(_dump_json(prod.model_dump(mode="json")) if args.format == "json" else products_to_markdown([prod], header="Product"))
+                print(_dump_json(prod.model_dump(mode="json")) if args.format == "json" else products_to_markdown([prod], header="Товар"))
+            elif args.cmd in ("substitutes", "favorites"):
+                items = client.get_favorites() if args.cmd == "favorites" else client.get_substitutes(args.product_code)
+                head = "Обране" if args.cmd == "favorites" else f"Заміни для {args.product_code}"
+                print(_dump_json([i.model_dump(mode="json") for i in items]) if args.format == "json" else products_to_markdown(items, header=head))
             elif args.cmd == "promos":
                 promos = client.get_promotions()
                 print(_dump_json([p.model_dump(mode="json") for p in promos]) if args.format == "json" else promos_to_markdown(promos))

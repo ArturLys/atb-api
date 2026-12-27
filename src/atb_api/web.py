@@ -50,19 +50,19 @@ def make_handler(
                     q = (qs.get("q") or [""])[0]
                     limit = int((qs.get("limit") or ["30"])[0])
                     total, items = client.search_products(q, shop_id=sid, limit=limit)
-                    self._send_html(products_to_html(items, title=f"ATB Search: {q} ({total} total)", query=q))
+                    self._send_html(products_to_html(items, title=f"Пошук: {q} ({total})", query=q))
                 elif parsed.path.startswith("/category/"):
                     cat_id = int(unquote(parsed.path.split("/category/", 1)[1]))
                     page = int((qs.get("page") or ["1"])[0])
                     items = client.get_category_products(cat_id, city_id=cid, shop_id=sid, page=page)
-                    self._send_html(products_to_html(items, title=f"ATB Category {cat_id}"))
+                    self._send_html(products_to_html(items, title=f"Категорія {cat_id}"))
                 elif parsed.path.startswith("/product/"):
                     code = unquote(parsed.path.split("/product/", 1)[1])
                     prod = client.get_product(code, city_id=cid, shop_id=sid)
                     self._send_html(product_to_html(prod))
                 elif parsed.path == "/promos":
                     promos = [p.model_dump(mode="json") for p in client.get_promotions(city_id=cid, shop_id=sid)]
-                    self._send_html(json_pre_html("ATB Promotions", promos))
+                    self._send_html(json_pre_html("Акції АТБ", promos))
                 elif parsed.path == "/shops":
                     city = (qs.get("city") or [None])[0]
                     street = (qs.get("street") or [None])[0]
@@ -70,11 +70,11 @@ def make_handler(
                     self._send_html(shops_to_html(shops))
                 elif parsed.path == "/cart":
                     cart = client.get_cart(city_id=cid, shop_id=sid)
-                    self._send_html(json_pre_html("ATB Cart", cart.model_dump(mode="json")))
+                    self._send_html(json_pre_html("Кошик АТБ", cart.model_dump(mode="json")))
                 elif parsed.path == "/orders":
                     self._send_html(
                         json_pre_html(
-                            "ATB Orders",
+                            "Замовлення АТБ",
                             {
                                 "active": client.get_active_orders(),
                                 "completed": client.get_completed_orders(),
@@ -82,9 +82,9 @@ def make_handler(
                         )
                     )
                 else:
-                    self._send_html(json_pre_html("Not Found", {"path": parsed.path}), HTTPStatus.NOT_FOUND)
+                    self._send_html(json_pre_html("Сторінки немає", {"path": parsed.path}), HTTPStatus.NOT_FOUND)
             except (AtbError, ValueError) as exc:
-                self._send_html(json_pre_html("ATB Error", {"error": str(exc)}), HTTPStatus.BAD_REQUEST)
+                self._send_html(json_pre_html("Помилка АТБ", {"error": str(exc)}), HTTPStatus.BAD_REQUEST)
 
     return AtbHandler
 

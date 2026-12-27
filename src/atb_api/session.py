@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,17 @@ from pydantic import BaseModel, Field
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "atb"
 DEFAULT_SESSION_FILE = DEFAULT_CONFIG_DIR / "session.json"
 PKCE_CHARSET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+
+
+def env_int(name: str) -> int | None:
+    """Integer env var; blank or unfilled ("${user_config.shop_id}") counts as not set."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    if not raw.isdigit():
+        print(f"atb: ignoring {name}={raw!r}, expected a number", file=sys.stderr)
+        return None
+    return int(raw)
 
 
 def normalize_phone(phone: str) -> str:
@@ -82,10 +94,12 @@ class SessionStore:
             session.access_token = env_tok.strip()
         if env_ref := os.environ.get("ATB_REFRESH_TOKEN"):
             session.refresh_token = env_ref.strip()
-        if env_city := os.environ.get("ATB_CITY_ID"):
-            session.city_id = int(env_city)
-        if env_shop := os.environ.get("ATB_SHOP_ID"):
-            session.shop_id = int(env_shop)
+        if (env_city := env_int("ATB_CITY_ID")) is not None:
+            session.city_id = env_city
+        if (env_shop := env_int("ATB_SHOP_ID")) is not None:
+            session.shop_id = env_shop
+        if env_age := os.environ.get("ATB_OVER_18", "").strip().lower():
+            session.is_over_18 = env_age in ("1", "true", "yes")
         if env_phone := os.environ.get("ATB_PHONE"):
             session.phone = env_phone.strip()
         return session

@@ -10,6 +10,9 @@ from typing import Any
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 _WEIGHT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g|л|l|мл|ml)\b", re.IGNORECASE)
+# "25 ф/п х 2г", "100 шт*5г": the pack holds N portions of this size.
+_MULTI_RE = re.compile(r"(\d+)\s*(?:ф/п|пак\w*|шт)?\.?\s*[*xх×]\s*(\d+(?:[.,]\d+)?)\s*(кг|kg|г|гр|g|л|l|мл|ml)\b", re.IGNORECASE)
+_PIECES_RE = re.compile(r"(\d+)\s*шт\b", re.IGNORECASE)
 _UNIT_SCALE = {"кг": (1.0, "kg"), "kg": (1.0, "kg"), "г": (1000.0, "kg"), "гр": (1000.0, "kg"), "g": (1000.0, "kg"),
                "л": (1.0, "L"), "l": (1.0, "L"), "мл": (1000.0, "L"), "ml": (1000.0, "L")}
 
@@ -60,8 +63,9 @@ class CategoryNode(_LooseModel):
     title: str | None = None
     parentId: int | None = None
     iconUrl: str | None = None
-    subCategories: list[CategoryNode] = Field(default_factory=list)
-    children: list[CategoryNode] = Field(default_factory=list)
+    subCategories: list[CategoryNode] = Field(
+        default_factory=list, validation_alias=AliasChoices("subcategories", "subCategories", "children")
+    )
 
     @property
     def label(self) -> str:
@@ -69,7 +73,7 @@ class CategoryNode(_LooseModel):
 
     @property
     def nested(self) -> list[CategoryNode]:
-        return self.subCategories or self.children
+        return self.subCategories
 
 
 class PromotionAction(_LooseModel):
@@ -165,19 +169,42 @@ class AtbProduct(_LooseModel):
         return str(self.quantityType or "").strip().lower() in ("кг", "kg")
 
     @property
+    def brand_name(self) -> str | None:
+        """Brand from the search index, or the 'Торгова марка' attribute of the extended card."""
+        if self.brand:
+            return self.brand
+        for a in (self.model_extra or {}).get("attibutes") or []:  # ATB's own spelling
+            if isinstance(a, dict) and a.get("label_slug") == "torgova-marka":
+                return str(a.get("value") or "") or None
+        return None
+
+    @property
+    def pack_size(self) -> tuple[float, str] | None:
+        """(amount, 'kg' | 'L' | 'pc') read from the title: "0,9 кг", "25 ф/п х 2г", "10 шт"."""
+        title = self.title or ""
+        count, m = 1.0, _MULTI_RE.search(title)
+        if m:
+            count, size, unit_text = float(m.group(1)), m.group(2), m.group(3)
+        elif m := _WEIGHT_RE.search(title):
+            size, unit_text = m.group(1), m.group(2)
+        elif m := _PIECES_RE.search(title):
+            return (float(m.group(1)), "pc") if int(m.group(1)) else None
+        else:
+            return None
+        qty = _num(size)
+        scale, unit = _UNIT_SCALE[unit_text.lower()]
+        return (count * qty / scale, unit) if qty and count else None
+
+    @property
     def unit_price(self) -> tuple[float, str] | None:
-        """(price, 'kg' | 'L') per kilo or litre: weighed goods are priced per kg, packs by the size in the title."""
+        """(price, 'kg' | 'L' | 'pc'): weighed goods are priced per kg, packs by the size in the title."""
         cur = self.current_price
         if not cur or cur <= 0:
             return None
         if self.is_weighed:
             return round(cur, 2), "kg"
-        m = _WEIGHT_RE.search(self.title or "")
-        qty = _num(m.group(1)) if m else None
-        if not m or not qty:
-            return None
-        scale, unit = _UNIT_SCALE[m.group(2).lower()]
-        return round(cur / (qty / scale), 2), unit
+        size = self.pack_size
+        return (round(cur / size[0], 2), size[1]) if size else None
 
 
 class CartItem(_LooseModel):
@@ -258,9 +285,9 @@ def product_from_multisearch(item: dict[str, Any], category: dict[str, Any] | No
 
 
 def unit_price_key(p: AtbProduct) -> tuple[int, float]:
-    """Sort key: cheapest per kg / L first, items without a unit price last (by plain price)."""
+    """Sort key: cheapest per kg / L first, items without a weight last (by plain price)."""
     up = p.unit_price
-    if up:
+    if up and up[1] != "pc":
         return 0, up[0]
     return 1, p.current_price or 0.0
 

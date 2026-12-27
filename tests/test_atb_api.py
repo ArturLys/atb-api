@@ -458,8 +458,11 @@ def test_login_page_keeps_codes_local_and_signs_in() -> None:
         assert "name='phone'" in send()
         with pytest.raises(urllib.error.HTTPError):
             send(to=url.rsplit("/", 1)[0] + "/")  # no secret path, no page
-        assert "Код не надіслано" in send("phone=12") and not calls
-        assert "name='code'" in send("phone=0731234567")
+        assert "Потрібен український номер" in send("phone=12") and "Потрібен" in send("phone=%2B48555123456") and not calls
+        assert "Надіслали на +380 73 123 45 67" in send("phone=73+123+45+67") and calls == [("phone", "+380731234567")]
+        assert "name='code'" in send()  # a reload keeps waiting for the code
+        assert "name='phone'" in send(to=url + "?new") and "name='phone'" in send()
+        send("phone=0731234567")
         assert "wrong &lt;code&gt;" in send("code=0000") and not done
         assert "Готово" in send("code=1234") and done == [True] and page.done
     finally:

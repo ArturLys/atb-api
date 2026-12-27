@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atb-market-api"
-version = "0.2.0"
+version = "0.2.1"
 description = "Неофіційний Python-клієнт і CLI для АТБ: ціни, акції, залишки, кошик. Unofficial ATB Market (Ukraine) API client: prices, stock, promos, cart, pickup."
 readme = "README.md"
 requires-python = ">=3.10"

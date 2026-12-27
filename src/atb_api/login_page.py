@@ -28,13 +28,14 @@ body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;back
 main{width:100%;max-width:360px;padding:24px;background:var(--card);border:1px solid light-dark(#1f1e1d26,#dedcd126);border-radius:12px}
 h1{font-size:20px;line-height:1.25;font-weight:600;margin:0 0 6px}p{margin:0 0 16px}form{margin:0}
 .box{display:flex;align-items:center;border:1px solid var(--edge);border-radius:8px;font-size:20px;font-variant-numeric:tabular-nums}
-.box:focus-within{border-color:var(--text);box-shadow:0 0 0 1px var(--text)}
+.box:focus-within{border-color:var(--text)}
 .box span{padding-left:14px;color:var(--dim)}
 input{flex:1;min-width:0;height:48px;padding:0 14px 0 8px;font:inherit;color:inherit;background:none;border:0;outline:0}
 .code input{padding:0 14px;text-align:center;letter-spacing:.35em}
 button{width:100%;min-height:44px;margin-top:12px;font:inherit;font-weight:600;color:light-dark(#fff,#141413);background:var(--text);border:0;border-radius:8px;cursor:pointer}
 button:hover{opacity:.9}button:focus-visible,a:focus-visible{outline:2px solid var(--text);outline-offset:2px}
-.err{min-height:20px;margin:6px 0 0;font-size:14px;color:var(--bad)}
+.err{margin:8px 0 0;font-size:14px;color:var(--bad)}
+.err:empty{display:none}
 small{display:block;margin-top:16px;font-size:13px;color:var(--dim)}
 .more{display:flex;justify-content:space-between;margin-top:16px;font-size:14px}
 .more a,.more button{width:auto;min-height:0;margin:0;padding:0;font:inherit;font-weight:400;color:var(--dim);background:none;text-decoration:underline;text-underline-offset:3px}

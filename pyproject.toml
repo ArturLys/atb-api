@@ -3,14 +3,14 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "atb-api"
-version = "0.1.0"
-description = "Lightweight unofficial pure-HTTP Python API client, CLI, and bare-bones HTML browser for ATB Market (Ukraine)"
+name = "atb-market-api"
+version = "0.2.0"
+description = "Неофіційний Python-клієнт і CLI для АТБ: ціни, акції, залишки, кошик. Unofficial ATB Market (Ukraine) API client: prices, stock, promos, cart, pickup."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Artur Lys" }]
-keywords = ["atb", "atbmarket", "grocery", "api", "ukraine", "curl_cffi", "async", "html"]
+keywords = ["atb", "atbmarket", "атб", "ціни", "акції", "grocery", "grocery-prices", "supermarket", "price-comparison", "api-client", "ukraine", "async"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -18,6 +18,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Natural Language :: Ukrainian",
     "Operating System :: OS Independent",
 ]
 dependencies = [
@@ -26,11 +28,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "psutil"]
 
 [project.urls]
 Homepage = "https://github.com/ArturLys/atb-api"
 Repository = "https://github.com/ArturLys/atb-api"
+Issues = "https://github.com/ArturLys/atb-api/issues"
 
 [project.scripts]
 atb = "atb_api.cli:main"
@@ -40,3 +43,4 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["live: talks to ATB's real servers (read-only)"]

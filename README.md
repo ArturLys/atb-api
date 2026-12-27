@@ -1,77 +1,77 @@
-# atb-api
+# atb-api: Python-клієнт для АТБ
 
-Unofficial Python client, CLI, and bare-bones HTML browser for **ATB Market** (`atbmarket.com`) in Ukraine. Uses `curl_cffi` TLS impersonation and pure HTTP instead of running Android emulators or headless Chromium (~35–45 MB RAM).
+[![PyPI](https://img.shields.io/pypi/v/atb-market-api)](https://pypi.org/project/atb-market-api/)
+[![CI](https://github.com/ArturLys/atb-api/actions/workflows/ci.yml/badge.svg)](https://github.com/ArturLys/atb-api/actions/workflows/ci.yml)
 
-> **Educational & Community Project**
-> This repository is an unofficial wrapper documented for personal scripts, meal planning, and research. ATB's mobile API relies on Cloudflare protection, internal test tokens, and custom OIDC endpoints that can change with app updates or WAF adjustments. Failures surface explicitly via `AuthRequiredError` and `ApiResponseError`.
+[In English](https://github.com/ArturLys/atb-api/blob/main/README.en.md)
 
-## Why `curl_cffi` + `Accept: application/json`
+Бібліотека й консольна команда для АТБ-Маркет: ціни, акції, залишки в конкретному магазині, пошук, кошик, обране, самовивіз і чеки. Працює через той самий API, що й мобільний застосунок АТБ, звичайними HTTP-запитами, без браузера й емулятора.
 
-Standard Python HTTP libraries hit Cloudflare 403 challenges on `api.zakaz.atbmarket.com`, and the Yii backend defaults to XML unless `Accept: application/json` is set. `atb-api` pairs `curl_cffi` (`impersonate="chrome"`) with exact mobile headers (`Accept: application/json`, `testzonetoken`, `Shop-ID`) and `multisearch.io` inventory search.
+Проєкт неофіційний, з компанією АТБ не пов'язаний. Офіційного відкритого API в АТБ немає, тому після оновлення їхнього застосунку щось може зламатися.
 
-## What It Covers
+Якщо тобі потрібен АТБ у Claude чи Cursor, а не в коді, бери [atb-mcp](https://github.com/ArturLys/atb-mcp).
 
-- **Store directory & self-pickup locations** (`/shopsaddresses`, `/receiving/get-pickup-shops`, automatically handling ATB's internal `id` vs `shopId` mapping).
-- **Catalog, promotions & fast product search** (`/catalog/list`, `/catalog/{id}`, `/promo/actions`, `/promo/actions/{id}`, `/product/{code}/extended`, `api.multisearch.io`). Search hits get the shop's own price and stock from its catalog; city names tolerate typos; a shop can be given by `id` or `shopId`.
-- **5-step OIDC PKCE OTP authentication** (`/register/login` -> `/auth/auth` -> `/third_mobile/interaction/{uid}/login` -> auth code -> `/auth/token`, using `id_token` Bearer auth) saved locally to `~/.config/atb/session.json`.
-- **Live cart, pickup slots, orders, e-receipts & checkout builder** (`/cart`, `GET /cart/clear`, `/checkout/data`, `/checkout/time-slots`, `/orders/active`, `/orders/completed`, `/orders/statuses`, `UserInfo`, `ereceipt.atbmarket.com`).
-- **Order safety**: checkout order submission (`POST /checkout`) and cancellation (`POST /cabinet/cancel-order`) require explicit `confirm_purchase=True` / `confirm_cancel=True` in code and default to in-store cash pickup (`paymethod="cash"`); CLI commands never place or cancel orders.
-
-## Installation
+## Встановлення
 
 ```bash
-pip install git+https://github.com/ArturLys/atb-api.git
-# or locally:
-pip install -e .
+pip install atb-market-api
 ```
 
-## Python Usage
+Пакет на PyPI називається `atb-market-api`, бо ім'я `atb-api` там зайняте. Імпортується як `atb_api`.
+
+## Python
 
 ```python
 from atb_api import AtbClient
 
-with AtbClient(city_id=433, shop_id=1679) as client:
-    total, items = client.search_products("молоко", limit=5)
-    for item in items:
-        print(item.title, item.current_price, item.resolved_code)
+with AtbClient() as atb:
+    shop = atb.find_shops(city="Львів", street="Городоцька")[0]
+    total, items = atb.search_products("гречка", shop_id=shop.id, limit=5)
+    for p in items:
+        print(p.title, p.current_price, p.unit_price, p.inStockQuantity)
+
+    # Чим замінити перший товар, якщо його розберуть
+    for p in atb.get_substitutes(items[0], shop_id=shop.id):
+        print(p.title, p.current_price)
 ```
 
-## CLI Quick Reference
+`unit_price` повертає ціну за кілограм, літр або штуку, наприклад `(96.9, 'kg')`. Є й асинхронний `AsyncAtbClient` з такими самими методами.
+
+## Команда `atb`
 
 ```bash
-# Find ATB stores without logging in
 atb shops --city Київ --street Хрещатик
-
-# Pin cityId and catalog shop.id locally
 atb set-shop --city-id 433 --shop-id 1679
 
-# Search inventory, inspect categories, fetch extended stock/ATB Card price
 atb search "молоко"
+atb promos
 atb categories
 atb product 135089
-atb search "гречка" --format html
+atb substitutes 135089
 
-# Sign in via SMS OTP + OIDC PKCE
-atb login --phone +380XXXXXXXXX
-# Or non-interactive 2-step flow:
-atb request-otp --phone +380XXXXXXXXX
-atb verify-otp --code 123456
-
-# Cart, pickup time slots, orders, e-receipts
+atb login --phone +380XXXXXXXXX    # або atb login --web, тоді номер і код вводиш у браузері
 atb cart
-atb slots
+atb favorites
 atb orders
 atb receipts
+atb logout
 
-# Bare-bones semantic HTML frontend (~35 MB RAM)
-atb serve --port 8762
+atb serve                          # проста сторінка з каталогом на http://127.0.0.1:8762
 ```
 
-## Configuration
+З `--format json` команда віддає дані для скриптів: `atb --format json search "кава"`.
 
-- `ATB_TOKEN`: JWT `id_token` Bearer override
-- `ATB_CITY_ID`: Default `cityId`
-- `ATB_SHOP_ID`: Default ATB store `id` (`Shop-ID` and multisearch `location`)
-- `ATB_SESSION_FILE`: Custom session JSON path
+Створити чи скасувати замовлення з командного рядка не можна. У коді для цього треба явно передати `confirm_purchase=True` або `confirm_cancel=True`.
 
-Looking for MCP server integration? See **[atb-mcp](https://github.com/ArturLys/atb-mcp)**.
+## Налаштування
+
+| Змінна | Для чого |
+|---|---|
+| `ATB_SHOP_ID`, `ATB_CITY_ID` | Магазин за замовчуванням |
+| `ATB_OVER_18` | `true`, щоб АТБ віддавав ціни й залишки алкоголю та тютюну |
+| `ATB_TOKEN` | Готовий токен замість збереженого входу |
+| `ATB_SESSION_FILE` | Інше місце для файлу сесії, типово `~/.config/atb/session.json` |
+
+Адреси, параметри й дивні місця цього API описано в [API.md](https://github.com/ArturLys/atb-mcp/blob/main/API.md).
+
+Ліцензія [MIT](https://github.com/ArturLys/atb-api/blob/main/LICENSE).
